@@ -33,10 +33,12 @@ const ARTIFACTS_DIR = path.resolve('tests/e2e/artifacts/fix-round-12');
 const ROUND_14_DIR = path.resolve('tests/e2e/artifacts/fix-round-14');
 const ROUND_15_DIR = path.resolve('tests/e2e/artifacts/fix-round-15');
 const ROUND_16_DIR = path.resolve('tests/e2e/artifacts/fix-round-16');
+const ROUND_17_DIR = path.resolve('tests/e2e/artifacts/fix-round-17');
 if (!existsSync(ARTIFACTS_DIR)) mkdirSync(ARTIFACTS_DIR, { recursive: true });
 if (!existsSync(ROUND_14_DIR)) mkdirSync(ROUND_14_DIR, { recursive: true });
 if (!existsSync(ROUND_15_DIR)) mkdirSync(ROUND_15_DIR, { recursive: true });
 if (!existsSync(ROUND_16_DIR)) mkdirSync(ROUND_16_DIR, { recursive: true });
+if (!existsSync(ROUND_17_DIR)) mkdirSync(ROUND_17_DIR, { recursive: true });
 
 async function safeLaunch() {
   try { return await chromium.launch({ headless: true }); }
@@ -933,6 +935,8 @@ async function runCompareAndCountConservation(browser, preset, { width, height, 
         perRowOffScale.push({
           rowId: off.getAttribute('data-row-off-scale'),
           p10: Number(off.getAttribute('data-off-scale-p10-seconds') || NaN),
+          // The renderer draws the p10-to-cap bar exactly when the row's p10 is on scale.
+          p10OnScale: (off.getAttribute('data-off-scale-bar-left-x') || '') !== '',
           dotCount,
         });
         if (dotCount > 0) offScaleRowsWithDots += 1;
@@ -973,6 +977,7 @@ test('round-16 R12-M1: (drawn dots) + (N below) + (N off scale) = rows * seeds a
   if (!browser) { t.diagnostic('playwright chromium not available; skipping'); return; }
   try {
     const SEEDS = 100;
+    let a320OffScaleRowsWithOnScaleP10 = 0;
     for (const preset of ['a321neo-three-class', 'a320']) {
       for (const viewport of [
         { width: 1280, height: 800, mobile: false, label: 'desktop' },
@@ -1007,34 +1012,25 @@ test('round-16 R12-M1: (drawn dots) + (N below) + (N off scale) = rows * seeds a
             + `its 100 runs must count into "N off scale"; got ${aboveCapTotal}. `
             + `texts=${JSON.stringify(texts)}`);
         }
-        // Off-scale rows with an in-window p10 must have dots drawn (the second half of
-        // R12-M1). We check every off-scale row: if its p10 is finite and inside the plot
-        // band, at least one dot must sit in the row's y-band. Rows whose p10 is off scale
-        // are excluded from the check (they legitimately draw no dots).
-        // We need the derived cap; skip the per-row check if there are no on-scale medians
-        // to derive from (extremely rare edge case).
+        // Off-scale rows with an on-scale p10 must have dots drawn (the second half of
+        // R12-M1); rows whose p10 is past the cap legitimately draw none.
         for (const row of obs.perRowOffScale) {
-          if (!Number.isFinite(row.p10)) continue;
-          // The p10 comes from live 100-seed values; there is no cap in the DOM at this
-          // point, so use a permissive rule: an off-scale row with dotCount == 0 that
-          // ALSO has p10 well into the plot band (below the median of the other rows,
-          // say < the panel's smallest off-scale median) is the smoking gun the pre-fix
-          // behaviour left. Rather than rebuild the derivation here, use the presence
-          // rule directly: for a321neo-three-class the only off-scale row has p10 above
-          // cap (front-to-back: 2411.9 s vs 2100 s cap) so dotCount == 0 is correct,
-          // and for a320 rotating-zone / back-to-front have p10 well inside the cap
-          // (~1390 s vs 1560 s cap) so they must have dotCount > 0.
-        }
-        if (preset === 'a320') {
-          // At least ONE off-scale row on a320 must have on-scale dots. rotating-zone
-          // and back-to-front both have p10 near 1390 s against a 1560 s cap; if the fix
-          // is in place, they contribute ~50-70 dots each.
-          assert.ok(obs.offScaleRowsWithDots >= 1,
-            `${preset} @ ${viewport.label}: at least one off-scale row must have on-scale dots drawn. `
-            + `Observed per-row: ${JSON.stringify(obs.perRowOffScale)}`);
+          if (row.p10OnScale) {
+            if (preset === 'a320') a320OffScaleRowsWithOnScaleP10 += 1;
+            assert.ok(row.dotCount > 0,
+              `${preset} @ ${viewport.label}: off-scale row ${row.rowId} has an on-scale p10 `
+              + `(${row.p10.toFixed(1)} s) but no dots drawn. Observed: ${JSON.stringify(obs.perRowOffScale)}`);
+          }
         }
       }
     }
+    // Round-17: the symmetric cap bracket (R13-m1) pulls a median within 2% above the cap
+    // back on scale, so the desktop a320 run (rotating-zone at cap + 11 s) has no such row any
+    // more. The phone run's seed still puts rotating-zone and back-to-front 21-23 s past the
+    // cap with p10 near 23:00, so the case this test guards must still occur on a320.
+    assert.ok(a320OffScaleRowsWithOnScaleP10 >= 1,
+      'a320: at least one off-scale row with an on-scale p10 must occur across both viewports, '
+      + 'or this test no longer exercises the R12-M1 dot pass for off-scale rows');
   } finally { await browser.close(); }
 });
 
@@ -1143,6 +1139,252 @@ test('round-16 screenshots: compare at 1280x800 and 400x800 on a320 and a321neo-
           return wrap && wrap.querySelectorAll('svg').length >= 2 && !wrap.textContent.includes('Running');
         }, {}, { timeout: 120000 });
         const file = path.join(ROUND_16_DIR, `compare-race-${preset}-${viewport.width}x${viewport.height}.png`);
+        await page.screenshot({ path: file, fullPage: true });
+        await context.close();
+      }
+    }
+  } finally { await browser.close(); }
+});
+
+// Round-17 R13-M1: the finding-sentence title wraps at DESKTOP widths too when the
+// composed sentence exceeds the frame. b789-three-class's committed cell ranks Southwest
+// as the fastest airline in several seeds; that title runs ~102 chars and clipped the
+// closing clock at 1280 in three of five seeds under the round-16 phone-only wrap. This
+// test iterates seeds 1-8 and asserts that WHEN the title exceeds the frame, every title
+// line's bbox sits inside the SVG and the concatenated text carries both clauses fully.
+test('round-17 R13-M1: at desktop widths the finding sentence wraps when it exceeds the frame; every line is inside the SVG (b789-three-class)', async (t) => {
+  const browser = await safeLaunch();
+  if (!browser) { t.diagnostic('playwright chromium not available; skipping'); return; }
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    let sawExceedingTitle = false;
+    for (let seedIdx = 1; seedIdx <= 8; seedIdx += 1) {
+      const seed = `r17m1-b789-s${seedIdx}`;
+      const page = await goto(await context.newPage(),
+        `${BASE_URL}/index.html?tab=race&mode=board&preset=b789-three-class&seed=${seed}`);
+      const seedSelect = await page.$('#seed-count-select');
+      if (seedSelect) await seedSelect.selectOption('100');
+      await page.click('#btn-compare');
+      await page.waitForFunction(() => {
+        const wrap = document.getElementById('strips-wrap');
+        return wrap && wrap.querySelectorAll('svg').length >= 2 && !wrap.textContent.includes('Running');
+      }, {}, { timeout: 120000 });
+      const observed = await page.evaluate(() => {
+        const wrap = document.getElementById('strips-wrap');
+        const svg = wrap.querySelector('svg');
+        const svgWidth = Number(svg.getAttribute('width'));
+        const svgHeight = Number(svg.getAttribute('height'));
+        const titleLines = Array.from(svg.querySelectorAll('text[data-strips-title-line]'));
+        const perLine = titleLines.map((t) => {
+          const bbox = t.getBBox();
+          return {
+            index: Number(t.getAttribute('data-strips-title-line')),
+            text: (t.textContent || ''),
+            left: bbox.x,
+            right: bbox.x + bbox.width,
+          };
+        });
+        return { svgWidth, svgHeight, perLine };
+      });
+      assert.ok(observed.perLine.length > 0,
+        `seed=${seed}: at least one title line must be drawn on the desktop compare panel`);
+      // Every line's bbox must sit inside the SVG viewBox.
+      for (const line of observed.perLine) {
+        assert.ok(line.left >= -0.5,
+          `seed=${seed}: title line ${line.index} left edge ${line.left.toFixed(2)} must be inside svg (>= 0)`);
+        assert.ok(line.right <= observed.svgWidth + 0.5,
+          `seed=${seed}: title line ${line.index} right edge ${line.right.toFixed(2)} must be <= svg width ${observed.svgWidth} `
+          + `(text "${line.text}")`);
+      }
+      // Concatenate all title lines. When the finding sentence is the airline-vs-textbook
+      // form, it carries the "boards fastest" and "wins on paper" clauses; a mid-word
+      // clip on the closing clock (the round-13 R13-M1 failure) would drop "wins on
+      // paper at M:SS." from the DOM entirely.
+      const composed = observed.perLine
+        .sort((a, b) => a.index - b.index)
+        .map((l) => l.text)
+        .join(' ');
+      if (/boards fastest at \d+:\d{2}/.test(composed) && /still wins on paper/.test(composed)) {
+        assert.match(composed, /still wins on paper at \d+:\d{2}/,
+          `seed=${seed}: composed title must carry the closing clock (no mid-word clip), got "${composed}"`);
+      }
+      // The exceeding-title case: seeds whose title is longer than the plot band area.
+      // 630 px is the desktop SVG width the app renders under this viewport; a wrap
+      // event means >1 title line (a second-line index appears).
+      if (observed.perLine.length > 1) sawExceedingTitle = true;
+    }
+    assert.ok(sawExceedingTitle,
+      'seeds 1-8 on b789-three-class must produce at least one title that exceeds the frame; '
+      + 'either the preset or the seed range needs updating if none did');
+    await context.close();
+  } finally { await browser.close(); }
+});
+
+// Round-17 R13-M2: an off-scale row whose p10 is on scale draws its in-window dots plus a
+// continuation chevron at the cap edge, painted after those dots, so the visible cluster is
+// not read as the whole distribution. A row whose p10 is already past the cap draws no bar,
+// no dots and no chevron. a320 (seed r17m2-a320: rotating-zone and back-to-front 19-33 s past
+// a 26:00 cap, p10 near 23:00) covers the first case; a321neo-three-class (front-to-back,
+// p10 ~40:30 against a 35:00 cap) covers the second. Each preset must actually produce its
+// case, or the test fails rather than passing vacuously.
+test('round-17 R13-M2: off-scale rows with on-scale runs carry a continuation chevron drawn over their dots; rows entirely past the cap carry none (a320, a321neo-three-class)', async (t) => {
+  const browser = await safeLaunch();
+  if (!browser) { t.diagnostic('playwright chromium not available; skipping'); return; }
+  try {
+    for (const preset of ['a320', 'a321neo-three-class']) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await goto(await context.newPage(),
+        `${BASE_URL}/index.html?tab=race&mode=board&preset=${preset}&seed=r17m2-${preset}`);
+      const seedSelect = await page.$('#seed-count-select');
+      if (seedSelect) await seedSelect.selectOption('100');
+      await page.click('#btn-compare');
+      await page.waitForFunction(() => {
+        const wrap = document.getElementById('strips-wrap');
+        return wrap && wrap.querySelectorAll('svg').length >= 2 && !wrap.textContent.includes('Running');
+      }, {}, { timeout: 120000 });
+      const rows = await page.evaluate(() => {
+        const out = [];
+        for (const svg of document.getElementById('strips-wrap').querySelectorAll('svg')) {
+          // chartX1 is the right end of the axis rule (the widest horizontal line).
+          let chartX1 = null;
+          let bestSpan = 0;
+          for (const line of svg.querySelectorAll('line')) {
+            const x1 = Number(line.getAttribute('x1'));
+            const x2 = Number(line.getAttribute('x2'));
+            if (!Number.isFinite(x1) || !Number.isFinite(x2)) continue;
+            if (Math.abs(Number(line.getAttribute('y1')) - Number(line.getAttribute('y2'))) > 0.001) continue;
+            if (Math.abs(x2 - x1) > bestSpan) { bestSpan = Math.abs(x2 - x1); chartX1 = Math.max(x1, x2); }
+          }
+          const children = Array.from(svg.children);
+          const circles = children.filter((c) => c.tagName === 'circle');
+          for (const off of svg.querySelectorAll('text[data-row-off-scale]')) {
+            const rowId = off.getAttribute('data-row-off-scale') || '';
+            const labelBox = off.getBBox();
+            const rowY = labelBox.y + labelBox.height / 2;
+            // Same y-band rule as the R12-M1 test: jitter keeps a row's dots within ~9.4 px.
+            const rowDots = circles.filter((c) => Math.abs(Number(c.getAttribute('cy')) - rowY) <= 12);
+            const bar = svg.querySelector(`rect[data-off-scale-row-bar="${rowId}"]`);
+            const chevron = svg.querySelector(`path[data-off-scale-continuation="${rowId}"]`);
+            const chevronBox = chevron ? chevron.getBBox() : null;
+            out.push({
+              rowId,
+              chartX1,
+              p10OnScale: (off.getAttribute('data-off-scale-bar-left-x') || '') !== '',
+              dotCount: rowDots.length,
+              lastDotIndex: Math.max(-1, ...rowDots.map((c) => children.indexOf(c))),
+              hasBar: !!bar,
+              chevronIndex: chevron ? children.indexOf(chevron) : -1,
+              chevronLeft: chevronBox ? chevronBox.x : null,
+              chevronRight: chevronBox ? chevronBox.x + chevronBox.width : null,
+              chevronMidY: chevronBox ? chevronBox.y + chevronBox.height / 2 : null,
+              rowY,
+              valueLeft: labelBox.x,
+            });
+          }
+        }
+        return out;
+      });
+      await context.close();
+      assert.ok(rows.length >= 1, `${preset}: expected at least one off-scale row in the board compare`);
+      let withRuns = 0;
+      let entirelyPast = 0;
+      for (const row of rows) {
+        if (row.p10OnScale) {
+          withRuns += 1;
+          assert.ok(row.hasBar, `${preset}: off-scale row ${row.rowId} has an on-scale p10 but no p10-to-cap bar`);
+          assert.ok(row.dotCount > 0, `${preset}: off-scale row ${row.rowId} has an on-scale p10 but no dots`);
+          assert.ok(row.chevronIndex >= 0,
+            `${preset}: off-scale row ${row.rowId} has ${row.dotCount} in-window dots but no continuation chevron`);
+          // Tip at chartX1 + 1; stroke caps widen the bbox by under a pixel.
+          assert.ok(Math.abs(row.chevronRight - (row.chartX1 + 1)) <= 1.5,
+            `${preset}: chevron right edge ${row.chevronRight.toFixed(2)} must sit at the cap edge `
+            + `chartX1 + 1 = ${(row.chartX1 + 1).toFixed(2)}`);
+          assert.ok(Math.abs(row.chevronMidY - row.rowY) <= 2,
+            `${preset}: chevron for ${row.rowId} must sit on its own row (y ${row.chevronMidY} vs ${row.rowY})`);
+          assert.ok(row.chevronIndex > row.lastDotIndex,
+            `${preset}: chevron for ${row.rowId} must be painted after the row's dots `
+            + `(chevron index ${row.chevronIndex}, last dot index ${row.lastDotIndex})`);
+          assert.ok(row.chevronRight < row.valueLeft - 4,
+            `${preset}: chevron for ${row.rowId} (right ${row.chevronRight.toFixed(2)}) must clear the printed `
+            + `value (left ${row.valueLeft.toFixed(2)})`);
+        } else {
+          entirelyPast += 1;
+          assert.ok(!row.hasBar, `${preset}: off-scale row ${row.rowId} with p10 past the cap must draw no bar`);
+          assert.equal(row.dotCount, 0, `${preset}: off-scale row ${row.rowId} with p10 past the cap must draw no dots`);
+          assert.equal(row.chevronIndex, -1,
+            `${preset}: off-scale row ${row.rowId} with p10 past the cap has no in-window cluster, so no chevron`);
+        }
+      }
+      if (preset === 'a320') {
+        assert.ok(withRuns >= 1,
+          `a320: seed r17m2-a320 must produce an off-scale row with on-scale runs. Rows: ${JSON.stringify(rows)}`);
+      } else {
+        assert.ok(entirelyPast >= 1,
+          `${preset}: seed r17m2-${preset} must produce an off-scale row with p10 past the cap. Rows: ${JSON.stringify(rows)}`);
+      }
+    }
+  } finally { await browser.close(); }
+});
+
+// Round-17 R13-m1: the 2% cap bracket is symmetric in the live page. No off-scale row's median
+// sits within 2% of the plot band above the cap, and no on-scale median sits within 2% below
+// it. The cap is derived from two on-scale median ticks (as in the R11-M2 test). b789's
+// review run had Delta 6 s past a 24:00 cap; a320's had two rows 12 s and 18 s past 26:00.
+test('round-17 R13-m1: no median sits within 2% of the plot band on either side of the cap (a320, b789-three-class)', async (t) => {
+  const browser = await safeLaunch();
+  if (!browser) { t.diagnostic('playwright chromium not available; skipping'); return; }
+  try {
+    for (const preset of ['a320', 'b789-three-class']) {
+      const { panels } = await runCompareAndMeasure(browser, preset, { width: 1280, height: 800 });
+      const medians = panels.flatMap((p) => p.medians.map((m) => ({ ...m, chartX0: p.chartX0, plotBandPx: p.plotBandPx })));
+      assert.ok(medians.length >= 2, `${preset}: at least two on-scale medians are needed to derive the cap`);
+      const sorted = [...medians].sort((a, b) => a.x - b.x);
+      const first = sorted[0];
+      const last = sorted[sorted.length - 1];
+      const secondsPerPx = (last.seconds - first.seconds) / (last.x - first.x);
+      const floor = first.seconds - secondsPerPx * (first.x - first.chartX0);
+      const cap = floor + secondsPerPx * first.plotBandPx;
+      const bracket = (cap - floor) * 0.02;
+      // 1 s of slack absorbs the sub-pixel error in the derived cap.
+      for (const m of medians) {
+        assert.ok(m.seconds < cap - bracket + 1,
+          `${preset}: on-scale ${m.rowId} at ${m.seconds.toFixed(1)} s sits inside the 2% bracket below cap ${cap.toFixed(1)} s`);
+      }
+      for (const off of panels.flatMap((p) => p.offScale)) {
+        assert.ok(off.seconds > cap + bracket - 1,
+          `${preset}: off-scale ${off.rowId} at ${off.seconds.toFixed(1)} s sits inside the 2% bracket above `
+          + `cap ${cap.toFixed(1)} s (bracket ${bracket.toFixed(1)} s); the cap should have risen a rung`);
+      }
+    }
+  } finally { await browser.close(); }
+});
+
+// Round-17 screenshots: compare on a320 and b789-three-class at 1280x800 and 400x800,
+// into tests/e2e/artifacts/fix-round-17/. Evidence for R13-M1 (title wraps, whole)
+// and R13-M2 (off-scale rows carry the continuation chevron).
+test('round-17 screenshots: compare at 1280x800 and 400x800 on a320 and b789-three-class', async (t) => {
+  const browser = await safeLaunch();
+  if (!browser) { t.diagnostic('playwright chromium not available; skipping'); return; }
+  try {
+    const presets = ['a320', 'b789-three-class'];
+    for (const preset of presets) {
+      for (const viewport of [
+        { width: 1280, height: 800, mobile: false },
+        { width: 400, height: 800, mobile: true },
+      ]) {
+        const contextOpts = { viewport: { width: viewport.width, height: viewport.height } };
+        if (viewport.mobile) { contextOpts.hasTouch = true; contextOpts.isMobile = true; }
+        const context = await browser.newContext(contextOpts);
+        const page = await goto(await context.newPage(),
+          `${BASE_URL}/index.html?tab=race&mode=board&preset=${preset}&seed=fr17-${preset}`);
+        const seedSelect = await page.$('#seed-count-select');
+        if (seedSelect) await seedSelect.selectOption('100');
+        await page.click('#btn-compare');
+        await page.waitForFunction(() => {
+          const wrap = document.getElementById('strips-wrap');
+          return wrap && wrap.querySelectorAll('svg').length >= 2 && !wrap.textContent.includes('Running');
+        }, {}, { timeout: 120000 });
+        const file = path.join(ROUND_17_DIR, `compare-race-${preset}-${viewport.width}x${viewport.height}.png`);
         await page.screenshot({ path: file, fullPage: true });
         await context.close();
       }

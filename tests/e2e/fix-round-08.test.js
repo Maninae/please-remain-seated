@@ -269,7 +269,9 @@ test('CSP: fonts load, fetches work, no violations on Race, Rankings, About', as
     await page.waitForFunction(() => {
       const el = document.querySelector('.compare-timing');
       return el && /runs/.test(el.textContent);
-    }, { timeout: 30000 });
+      // A full compare under the suite's parallel Chromium load can exceed 30 s; this test
+      // checks CSP, not speed, so it uses the same 120 s budget as the other compare waits.
+    }, null, { timeout: 120000 });
 
     // About tab.
     await page.goto(`${BASE_URL}/index.html?tab=about&seed=csp-about`, { waitUntil: 'load' });

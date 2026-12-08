@@ -5,7 +5,7 @@
  * Public API:
  *   computeStripsAxisPolicy(rowsAcrossBothPanels, { preset }) -> {
  *     floorSeconds, capSeconds,
- *     rowsOffScale, belowFloorDotCounts, aboveCapDotCounts,
+ *     rowsOffScale,
  *     airlineSpanFraction, plotBandSeconds, capStepInfo, preset,
  *   }
  *
@@ -22,17 +22,18 @@
  *     slightly wider band is worth keeping the airline neighbours on scale.
  *     capStepInfo.stopReason records the step-down outcome; capStepInfo.raisedForOffScaleCap
  *     records whether the follow-up widened the cap.
- *   - Off-scale rows: any median STRICTLY above the cap. A median within 2% of the cap
- *     used to be treated as off-scale ("legibility bracket"), but this labelled rows with a
- *     median inside the cap "(off scale)" beside an axis whose top tick equalled or
- *     exceeded that value. The cap-raise pass below now handles the legibility case: if
- *     any on-scale median sits within 2% of the cap, the cap steps UP one rung so the
- *     median comfortably clears the top of the axis, and the row stays on-scale. Off-scale
- *     rows draw as a broken bar in the right gutter with the true value printed; NEVER as
- *     a clamped dot on the cap. (round-16 R12-m2)
- *   - Dot counts per row: p10-p90 dots outside the [floor, cap] window count into the
- *     "N below" and "N off scale" edge marks. Off-scale rows contribute zero to these
- *     counts because they are treated as separate rows entirely.
+ *   - Off-scale rows: any median STRICTLY above the cap. The 2% bracket around the cap
+ *     is SYMMETRIC (round-17 R13-m1): a median within 2% BELOW the cap raises the cap a
+ *     rung so it clears the top-of-axis legibility edge, and a median within 2% ABOVE the
+ *     cap raises the cap a rung so a row is never labelled off scale for a hair. In both
+ *     cases the three-row limit re-runs on the higher cap. Off-scale rows draw as a
+ *     broken bar in the right gutter with the true value printed; NEVER as a clamped dot
+ *     on the cap. (round-16 R12-m2, round-17 R13-m1)
+ *   - Dot counts: p10-p90 dots outside the [floor, cap] window count into the
+ *     "N below" and "N off scale" edge marks. Counting is done inside the renderer's
+ *     dot loop so off-scale rows contribute their in-window and out-of-window runs on
+ *     the same footing as on-scale rows (round-16 R12-M1); the policy does not carry a
+ *     per-row map.
  *
  * Pure module. No DOM. No side effects. Testable at unit level against the committed cell
  * files: given each preset's real medians, the invariants can be checked from the numbers
@@ -174,23 +175,10 @@ export function computeStripsAxisPolicy(rows, opts = {}) {
     if (r.median > capSeconds + 1e-9) rowsOffScale.add(r.id);
   }
 
-  // Dot counts feed the "N below" / "N off scale" edge marks. Off-scale rows are handled
-  // as their own broken-bar rows, so their dots are not counted here.
-  const belowFloorDotCounts = new Map();
-  const aboveCapDotCounts = new Map();
-  for (const r of summarised) {
-    if (rowsOffScale.has(r.id)) continue;
-    let below = 0;
-    let above = 0;
-    const values = Array.isArray(r.values) ? r.values : [];
-    for (const v of values) {
-      if (!Number.isFinite(v)) continue;
-      if (v < floorSeconds) below += 1;
-      else if (v > capSeconds) above += 1;
-    }
-    belowFloorDotCounts.set(r.id, below);
-    aboveCapDotCounts.set(r.id, above);
-  }
+  // Round-17 R13-m2: the previous belowFloorDotCounts / aboveCapDotCounts maps skipped
+  // off-scale rows and thus contradicted what the renderer prints (the R12-M1 fix counts
+  // every row's out-of-window runs, off-scale or not). No consumer used the maps; they
+  // are removed so a future caller cannot silently re-introduce the R12-M1 regression.
 
   // Round-16 R12-m2: on-scale is now median <= cap (strict off-scale > cap); the raise
   // pass above already guarantees no on-scale median sits in the top-of-axis legibility
@@ -207,8 +195,6 @@ export function computeStripsAxisPolicy(rows, opts = {}) {
     floorSeconds,
     capSeconds,
     rowsOffScale,
-    belowFloorDotCounts,
-    aboveCapDotCounts,
     airlineSpanFraction,
     plotBandSeconds: plotBand,
     capStepInfo,
@@ -252,8 +238,6 @@ function emptyPolicy(preset) {
     floorSeconds: 0,
     capSeconds: 60,
     rowsOffScale: new Set(),
-    belowFloorDotCounts: new Map(),
-    aboveCapDotCounts: new Map(),
     airlineSpanFraction: 0,
     plotBandSeconds: 60,
     capStepInfo: {
@@ -309,9 +293,14 @@ function stepDownCap({ startCap, floor, airlineMedians, thirdLargest }) {
   return { finalCap: lastTried, stopReason: 'rungLimit' };
 }
 
-// Round-16 R12-m2: two conditions can force a cap raise. Off-scale is now STRICTLY above
-// cap; a median in the top-of-axis legibility bracket (within 2% of cap while at or below
-// cap) is separate: raising past it keeps the row on scale rather than mislabelling it.
+// Round-16 R12-m2 + Round-17 R13-m1: three conditions can force a cap raise.
+// Off-scale is STRICTLY above cap; the 2% bracket around the cap is SYMMETRIC.
+//   - A median within 2% BELOW cap sits at the top-of-axis legibility edge; raising
+//     the cap keeps the row comfortably on scale.
+//   - A median within 2% ABOVE cap would be labelled off scale for a hair; raising the
+//     cap a rung pulls it back on scale (then re-runs the three-row limit).
+//   - The MAX_OFF_SCALE_ROWS cap remains: if more than three rows sit strictly above cap
+//     the cap walks up until the population is bounded or the ladder ends.
 function countStrictlyAboveCap(medians, cap) {
   let n = 0;
   for (const m of medians) if (m > cap + 1e-9) n += 1;
@@ -327,10 +316,20 @@ function anyMedianWithinLegibilityBracket(medians, cap, floor) {
   return false;
 }
 
+function anyMedianJustAboveCap(medians, cap, floor) {
+  const plotBand = Math.max(1, cap - floor);
+  const upper = cap + plotBand * OFF_SCALE_MARGIN_FRACTION;
+  for (const m of medians) {
+    if (m > cap + 1e-9 && m <= upper + 1e-9) return true;
+  }
+  return false;
+}
+
 function raiseCapForOffScaleAndLegibility({ startCap, floor, medians }) {
   const shouldRaise = (cap) => (
     countStrictlyAboveCap(medians, cap) > MAX_OFF_SCALE_ROWS
     || anyMedianWithinLegibilityBracket(medians, cap, floor)
+    || anyMedianJustAboveCap(medians, cap, floor)
   );
   if (!shouldRaise(startCap)) return { finalCap: startCap, stopReason: 'withinCap' };
   const startMinutes = startCap / 60;

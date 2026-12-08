@@ -32,7 +32,9 @@ import {
 } from './charts-svg-dom.js';
 import { niceCeiling } from './axis-scale.js';
 import { computeStripsAxisPolicy } from './strips-axis-policy.js';
-import { drawRowLabel, drawBandBreakTick, drawOffScaleRow } from './strips-draw-rows.js';
+import {
+  drawRowLabel, drawBandBreakTick, drawOffScaleRow, drawOffScaleContinuationMark,
+} from './strips-draw-rows.js';
 import { drawStripsAxis, drawAxisEdgeNotes } from './strips-draw-axis.js';
 
 // Round-05: bumped from 130 -> 200 px so the wider airline labels ("Southwest (2026 assigned
@@ -159,17 +161,20 @@ export function renderStrips(host, series, options = {}) {
   const { chartX0, chartX1, isPhone, labelAboveHeight } = geom;
   const rowSpacing = STRIPS_ROW_HEIGHT + labelAboveHeight;
 
-  // Round-16 R12-M3: at phone widths the finding sentence wraps into up to three lines so
-  // it fits inside the SVG viewBox instead of being clipped at the right edge. Desktop
-  // widths keep the single-line title; the wide left gutter (200 px) means the sentence
-  // still fits at 630 px svg width without wrapping. The extra title lines push the axis
-  // down so the wrapped title sits above the plot band, not on top of it.
+  // Round-17 R13-M1: the finding sentence wraps at ANY width when the composed sentence
+  // exceeds the frame. The prior code gated the wrap on isPhone and the comment attributed
+  // the desktop fit to "the wide left gutter (200 px)"; the title is drawn at x=4 and
+  // spans the whole SVG width, so the gutter has nothing to do with it. What actually
+  // held on desktop was that most preset titles happen to top out under 520 px; a b789
+  // ranking that names Southwest as the fastest airline blew past a 630 px frame by
+  // 40 px, clipping the closing clock. Wrap against the SVG width minus the title's own
+  // padding at every width; up to three lines; the SVG grows to make room via
+  // titleExtraLines. Desktop titles that already fit stay single-line because
+  // wrapStripsTitleLines returns a single line when the text fits maxChars.
   const titleText = options.title || '';
   const titleWrapWidth = Math.max(1, width - STRIPS_TITLE_X - STRIPS_TITLE_RIGHT_PADDING);
   const titleLines = titleText
-    ? (isPhone
-      ? wrapStripsTitleLines(titleText, titleWrapWidth)
-      : [titleText])
+    ? wrapStripsTitleLines(titleText, titleWrapWidth)
     : [];
   const titleExtraLines = Math.max(0, titleLines.length - 1);
   const paddingTop = STRIPS_PADDING_TOP + floorNoteHeight
@@ -280,7 +285,15 @@ export function renderStrips(host, series, options = {}) {
       });
     }
 
-    if (isOffScale) continue;
+    if (isOffScale) {
+      // Drawn after the dots so runs piled at the cap never cover the continuation mark.
+      if (Number.isFinite(p10) && p10 < paddedMax) {
+        drawOffScaleContinuationMark(svg, {
+          rowId: s.id, chartX1, rowY, highlight: !!s.highlight,
+        });
+      }
+      continue;
+    }
 
     // Median tick, drawn only when the median is on-scale. Off-scale rows print their
     // true value at the right gutter (via drawOffScaleRow) and get no tick; the tick and
